@@ -1694,7 +1694,7 @@ impl Connection {
             match msg_type {
                 // Error (4) - may contain error or success info
                 x if x == MessageType::Error as u8 => {
-                    let (error_code, error_msg, _cid, row_count) = self.parse_error_info_with_rowcount(&mut buf)?;
+                    let (error_code, error_msg, _cid, row_count, _) = self.parse_error_info_with_rowcount(&mut buf)?;
                     rows_affected = row_count;
                     if error_code != 0 && error_code != 1403 {
                         return Err(Error::OracleError {
@@ -1775,23 +1775,29 @@ impl Connection {
         self.ensure_ready().await?;
 
         // Build fetch message
-        let fetch_msg = FetchMessage::new(cursor_id, fetch_size);
+        let mut fetch_msg = FetchMessage::new(cursor_id, fetch_size);
 
         let mut inner = self.inner.lock().await;
-        let request = fetch_msg.build_request(&inner.capabilities)?;
+        // Continue the connection's TTC sequence — a hard-coded 0 here desyncs the
+        // wire protocol and the next call on the connection dies with "early eof".
+        fetch_msg.set_sequence_number(inner.next_sequence_number());
+        let large_sdu = inner.large_sdu;
+        let request = fetch_msg.build_request(&inner.capabilities, large_sdu)?;
         inner.send(&request).await?;
 
-        // Receive and parse response
+        // Receive and parse response (one packet per <=100-row batch)
         let response = inner.receive().await?;
         if response.len() <= PACKET_HEADER_SIZE {
             return Err(Error::Protocol("Empty fetch response".to_string()));
         }
 
-        // Parse row data from response
+        // Parse row data from response. Reuse the main query-response parser (it already
+        // handles row headers, bit vectors, the terminal error message, and now sets
+        // has_more_rows/cursor_id) rather than the narrower parse_fetch_response.
         let payload = &response[PACKET_HEADER_SIZE..];
         let caps = inner.capabilities.clone();
         drop(inner); // Release lock before parsing
-        self.parse_fetch_response(payload, columns, &caps)
+        self.parse_query_response_with_columns(payload, &caps, columns)
     }
 
     /// Fetch rows from a REF CURSOR
@@ -2646,6 +2652,7 @@ impl Connection {
         let mut rows: Vec<Row> = Vec::new();
         let mut cursor_id: u16 = 0;
         let mut row_count: u64 = 0;
+        let mut has_more_rows = false;
         let mut end_of_response = false;
 
         // Bit vector for duplicate column optimization
@@ -2689,9 +2696,10 @@ impl Connection {
 
                 // Error (4) - completion or error
                 x if x == MessageType::Error as u8 => {
-                    let (error_code, error_msg, cid, rc) = self.parse_error_info_with_rowcount(&mut buf)?;
+                    let (error_code, error_msg, cid, rc, more) = self.parse_error_info_with_rowcount(&mut buf)?;
                     cursor_id = cid;
                     row_count = rc;
+                    has_more_rows = more;
                     if error_code != 0 && error_code != 1403 {
                         // 1403 is "no data found" which is not an error for queries
                         return Err(Error::OracleError {
@@ -2740,7 +2748,7 @@ impl Connection {
             columns,
             rows,
             rows_affected: row_count,
-            has_more_rows: false,
+            has_more_rows,
             cursor_id,
         })
     }
@@ -2835,7 +2843,7 @@ impl Connection {
 
                 // Error (4) - completion or error
                 x if x == MessageType::Error as u8 => {
-                    let (error_code, error_msg, _cid, rc) = self.parse_error_info_with_rowcount(&mut buf)?;
+                    let (error_code, error_msg, _cid, rc, _) = self.parse_error_info_with_rowcount(&mut buf)?;
                     row_count = rc;
                     if error_code != 0 {
                         return Err(Error::OracleError {
@@ -3647,7 +3655,7 @@ impl Connection {
             match msg_type {
                 // Error (4) - may contain error or success info
                 x if x == MessageType::Error as u8 => {
-                    let (error_code, error_msg, cid, row_count) = self.parse_error_info_with_rowcount(&mut buf)?;
+                    let (error_code, error_msg, cid, row_count, _) = self.parse_error_info_with_rowcount(&mut buf)?;
                     cursor_id = cid;
                     rows_affected = row_count;
                     if error_code != 0 && error_code != 1403 {
@@ -3701,7 +3709,7 @@ impl Connection {
     }
 
     /// Parse error info and return (error_code, error_msg, cursor_id, row_count)
-    fn parse_error_info_with_rowcount(&self, buf: &mut ReadBuffer) -> Result<(u32, Option<String>, u16, u64)> {
+    fn parse_error_info_with_rowcount(&self, buf: &mut ReadBuffer) -> Result<(u32, Option<String>, u16, u64, bool)> {
         // End of call status
         let _call_status = buf.read_ub4()?;
         // End to end seq#
@@ -3798,7 +3806,14 @@ impl Connection {
             None
         };
 
-        Ok((error_code, error_msg, cursor_id, row_count))
+        // The cursor still has rows when the server row_count is non-zero or the
+        // active-cursor flag (0x20) is set — mirrors parse_error_message_info.
+        // More rows remain unless the server terminated the fetch with ORA-01403
+        // (no_data_found). row_count is the cumulative SELECT count (always > 0) and the
+        // 0x20 flag is not set on the initial prefetch batch, so neither is a reliable
+        // signal on its own; the 1403 terminator is.
+        let more_rows = error_code != 1403;
+        Ok((error_code, error_msg, cursor_id, row_count, more_rows))
     }
 
     /// Parse describe info from response to extract column metadata

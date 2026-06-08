@@ -21,6 +21,8 @@ pub struct FetchMessage {
     orientation: Option<FetchOrientation>,
     /// Fetch offset/position for scrollable cursors
     offset: i64,
+    /// TTC message sequence number (must continue the connection's sequence)
+    sequence_number: u8,
 }
 
 impl FetchMessage {
@@ -31,6 +33,7 @@ impl FetchMessage {
             num_rows,
             orientation: None,
             offset: 0,
+            sequence_number: 1,
         }
     }
 
@@ -46,17 +49,27 @@ impl FetchMessage {
             num_rows,
             orientation: Some(orientation),
             offset,
+            sequence_number: 1,
         }
     }
 
-    /// Build the fetch request packet
-    pub fn build_request(&self, _caps: &Capabilities) -> Result<Bytes> {
+    /// Set the TTC sequence number for this message's header.
+    pub fn set_sequence_number(&mut self, seq: u8) {
+        self.sequence_number = seq;
+    }
+
+    /// Build the fetch request packet. `large_sdu` must match the connection's
+    /// negotiated capability: when true the packet length is a 4-byte field (and there
+    /// is no 2-byte checksum), exactly as the execute path frames its packets. Sending a
+    /// 2-byte length on a large-SDU connection makes the server reject the packet with a
+    /// MARKER (reset), which desyncs the connection ("early eof" on the next call).
+    pub fn build_request(&self, _caps: &Capabilities, large_sdu: bool) -> Result<Bytes> {
         let mut buf = WriteBuffer::new();
 
         // Write message header
         buf.write_u8(MessageType::Function as u8)?;
         buf.write_u8(FunctionCode::Fetch as u8)?;
-        buf.write_u8(0)?; // Sequence number
+        buf.write_u8(self.sequence_number)?; // Sequence number
 
         // Write fetch body
         buf.write_ub4(self.cursor_id as u32)?;
@@ -68,15 +81,23 @@ impl FetchMessage {
             buf.write_ub4(self.offset as u32)?; // Fetch position (for absolute/relative)
         }
 
-        // Build packet with header
+        // Build packet with header. The packet length must cover the full packet —
+        // the 8-byte header, the 2-byte data-flags word, AND the payload. Omitting the
+        // data-flags word produced a packet whose length field was 2 bytes short, which
+        // the server treated as a malformed packet and answered with a MARKER (reset),
+        // desyncing the connection ("early eof" on the next call).
         let payload = buf.freeze();
-        let packet_len = PACKET_HEADER_SIZE + payload.len();
+        let packet_len = PACKET_HEADER_SIZE + 2 + payload.len();
 
         let mut packet = BytesMut::with_capacity(packet_len);
 
-        // Packet header
-        packet.put_u16(packet_len as u16); // Length
-        packet.put_u16(0); // Checksum
+        // Packet header — 4-byte length for large SDU, else 2-byte length + checksum.
+        if large_sdu {
+            packet.put_u32(packet_len as u32);
+        } else {
+            packet.put_u16(packet_len as u16); // Length
+            packet.put_u16(0); // Checksum
+        }
         packet.put_u8(PacketType::Data as u8);
         packet.put_u8(0); // Flags
         packet.put_u16(0); // Header checksum
@@ -117,7 +138,7 @@ mod tests {
         let msg = FetchMessage::new(1, 100);
         let caps = Capabilities::new();
 
-        let packet = msg.build_request(&caps).unwrap();
+        let packet = msg.build_request(&caps, false).unwrap();
 
         // Check packet header
         assert!(packet.len() > PACKET_HEADER_SIZE);
