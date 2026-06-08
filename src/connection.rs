@@ -1694,7 +1694,7 @@ impl Connection {
             match msg_type {
                 // Error (4) - may contain error or success info
                 x if x == MessageType::Error as u8 => {
-                    let (error_code, error_msg, _cid, row_count) = self.parse_error_info_with_rowcount(&mut buf)?;
+                    let (error_code, error_msg, _cid, row_count, _) = self.parse_error_info_with_rowcount(&mut buf)?;
                     rows_affected = row_count;
                     if error_code != 0 && error_code != 1403 {
                         return Err(Error::OracleError {
@@ -2646,6 +2646,7 @@ impl Connection {
         let mut rows: Vec<Row> = Vec::new();
         let mut cursor_id: u16 = 0;
         let mut row_count: u64 = 0;
+        let mut has_more_rows = false;
         let mut end_of_response = false;
 
         // Bit vector for duplicate column optimization
@@ -2689,9 +2690,10 @@ impl Connection {
 
                 // Error (4) - completion or error
                 x if x == MessageType::Error as u8 => {
-                    let (error_code, error_msg, cid, rc) = self.parse_error_info_with_rowcount(&mut buf)?;
+                    let (error_code, error_msg, cid, rc, more) = self.parse_error_info_with_rowcount(&mut buf)?;
                     cursor_id = cid;
                     row_count = rc;
+                    has_more_rows = more;
                     if error_code != 0 && error_code != 1403 {
                         // 1403 is "no data found" which is not an error for queries
                         return Err(Error::OracleError {
@@ -2740,7 +2742,7 @@ impl Connection {
             columns,
             rows,
             rows_affected: row_count,
-            has_more_rows: false,
+            has_more_rows,
             cursor_id,
         })
     }
@@ -2835,7 +2837,7 @@ impl Connection {
 
                 // Error (4) - completion or error
                 x if x == MessageType::Error as u8 => {
-                    let (error_code, error_msg, _cid, rc) = self.parse_error_info_with_rowcount(&mut buf)?;
+                    let (error_code, error_msg, _cid, rc, _) = self.parse_error_info_with_rowcount(&mut buf)?;
                     row_count = rc;
                     if error_code != 0 {
                         return Err(Error::OracleError {
@@ -3647,7 +3649,7 @@ impl Connection {
             match msg_type {
                 // Error (4) - may contain error or success info
                 x if x == MessageType::Error as u8 => {
-                    let (error_code, error_msg, cid, row_count) = self.parse_error_info_with_rowcount(&mut buf)?;
+                    let (error_code, error_msg, cid, row_count, _) = self.parse_error_info_with_rowcount(&mut buf)?;
                     cursor_id = cid;
                     rows_affected = row_count;
                     if error_code != 0 && error_code != 1403 {
@@ -3701,7 +3703,7 @@ impl Connection {
     }
 
     /// Parse error info and return (error_code, error_msg, cursor_id, row_count)
-    fn parse_error_info_with_rowcount(&self, buf: &mut ReadBuffer) -> Result<(u32, Option<String>, u16, u64)> {
+    fn parse_error_info_with_rowcount(&self, buf: &mut ReadBuffer) -> Result<(u32, Option<String>, u16, u64, bool)> {
         // End of call status
         let _call_status = buf.read_ub4()?;
         // End to end seq#
@@ -3728,8 +3730,8 @@ impl Connection {
         buf.skip_ub1()?;
         // UPI parameter
         buf.skip_ub1()?;
-        // Flags (second)
-        buf.skip_ub1()?;
+        // Flags (second) — carries the "more rows / active cursor" bit (0x20)
+        let err_flags = buf.read_u8()?;
         // Rowid (rba, partition_id, skip 1, block_num, slot_num)
         buf.skip_ub4()?; // rba
         buf.skip_ub2()?; // partition_id
@@ -3798,7 +3800,10 @@ impl Connection {
             None
         };
 
-        Ok((error_code, error_msg, cursor_id, row_count))
+        // The cursor still has rows when the server row_count is non-zero or the
+        // active-cursor flag (0x20) is set — mirrors parse_error_message_info.
+        let more_rows = row_count > 0 || (err_flags & 0x20) != 0;
+        Ok((error_code, error_msg, cursor_id, row_count, more_rows))
     }
 
     /// Parse describe info from response to extract column metadata
