@@ -364,6 +364,8 @@ pub mod verifier_type {
     pub const V11G_1: u32 = 0xb152;
     pub const V11G_2: u32 = 0x1b25;
     pub const V12C: u32 = 0x4815;
+    /// Oracle 10G legacy (case-insensitive, DES) password verifier
+    pub const V10G: u32 = 0x939;
 }
 
 // =============================================================================

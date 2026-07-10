@@ -17,7 +17,8 @@ use crate::buffer::{ReadBuffer, WriteBuffer};
 use crate::capabilities::Capabilities;
 use crate::constants::{auth_mode, verifier_type, FunctionCode, MessageType, PacketType, PACKET_HEADER_SIZE};
 use crate::crypto::{
-    decrypt_cbc_192, decrypt_cbc_256, encrypt_cbc_192, encrypt_cbc_256_pkcs7,
+    decrypt_cbc_128, decrypt_cbc_192, decrypt_cbc_256, encrypt_cbc_128_pkcs7, encrypt_cbc_192,
+    encrypt_cbc_256_pkcs7, generate_10g_combo_key, generate_10g_password_hash,
     generate_11g_combo_key, generate_11g_password_hash, generate_12c_combo_key,
     generate_12c_password_hash, generate_salt, generate_session_key_part, pbkdf2_derive,
 };
@@ -341,8 +342,15 @@ impl AuthMessage {
 
         // Session key (client portion)
         let session_key_hex = hex::encode_upper(session_key);
-        // For 12c, use first 64 chars; for 11g, use first 96 chars
-        let key_len = if self.verifier_type == verifier_type::V12C { 64 } else { 96 };
+        // 11g uses a 48-byte session key (96 hex chars); 10g and 12c use 32
+        // bytes (64 hex chars).
+        let key_len = if self.verifier_type == verifier_type::V11G_1
+            || self.verifier_type == verifier_type::V11G_2
+        {
+            96
+        } else {
+            64
+        };
         let key_str = &session_key_hex[..key_len.min(session_key_hex.len())];
         self.write_key_value(&mut buf, "AUTH_SESSKEY", key_str, 1)?;
 
@@ -516,8 +524,46 @@ impl AuthMessage {
             verifier_type::V11G_1 | verifier_type::V11G_2 => {
                 self.generate_11g_verifier(&vfr_bytes, &server_key_bytes)
             }
+            verifier_type::V10G => self.generate_10g_verifier(&server_key_bytes),
             _ => Err(Error::UnsupportedVerifierType(self.verifier_type)),
         }
+    }
+
+    /// Generate 10g verifier (legacy DES password verifier over an AES-128
+    /// O5LOGON handshake). Same flow as 12c; only the source of the key
+    /// material differs — the AES-128 key is the 8-byte DES verifier padded to
+    /// 16 bytes with zeros, and the combo key uses a 16-byte PBKDF2 length.
+    fn generate_10g_verifier(&mut self, server_key: &[u8]) -> Result<()> {
+        let password_str = std::str::from_utf8(&self.password)
+            .map_err(|_| Error::AuthenticationFailed("Password is not valid UTF-8".to_string()))?;
+        let password_hash = generate_10g_password_hash(&self.username, password_str);
+
+        // Decrypt server's session key part
+        let session_key_part_a = decrypt_cbc_128(&password_hash, server_key)?;
+
+        // Generate client's session key part (same length as server's)
+        let session_key_part_b = generate_session_key_part(session_key_part_a.len());
+
+        // Encrypt client's part (uses PKCS7 padding)
+        let encrypted_client_key = encrypt_cbc_128_pkcs7(&password_hash, &session_key_part_b)?;
+        self.client_session_key = Some(encrypted_client_key);
+
+        // Generate combo key (same PBKDF2 path as 12c, 16-byte key)
+        let csk_salt = self.session_data.auth_pbkdf2_csk_salt.as_ref()
+            .ok_or_else(|| Error::AuthenticationFailed("Missing AUTH_PBKDF2_CSK_SALT".to_string()))?;
+        let csk_salt_bytes = hex::decode(csk_salt)
+            .map_err(|e| Error::Protocol(format!("Invalid CSK_SALT hex: {}", e)))?;
+        let sder_count = self.session_data.auth_pbkdf2_sder_count
+            .ok_or_else(|| Error::AuthenticationFailed("Missing AUTH_PBKDF2_SDER_COUNT".to_string()))?;
+
+        self.combo_key = Some(generate_10g_combo_key(
+            &session_key_part_a,
+            &session_key_part_b,
+            &csk_salt_bytes,
+            sder_count,
+        ));
+
+        Ok(())
     }
 
     /// Generate 12c verifier
@@ -593,6 +639,8 @@ impl AuthMessage {
         // Encrypt based on verifier type (uses PKCS7 padding)
         let encrypted = if self.verifier_type == verifier_type::V12C {
             encrypt_cbc_256_pkcs7(combo_key, &password_with_salt)?
+        } else if self.verifier_type == verifier_type::V10G {
+            encrypt_cbc_128_pkcs7(combo_key, &password_with_salt)?
         } else {
             encrypt_cbc_192(combo_key, &password_with_salt)?
         };
@@ -643,6 +691,8 @@ impl AuthMessage {
 
             let decrypted = if self.verifier_type == verifier_type::V12C {
                 decrypt_cbc_256(combo_key, &encrypted)?
+            } else if self.verifier_type == verifier_type::V10G {
+                decrypt_cbc_128(combo_key, &encrypted)?
             } else {
                 decrypt_cbc_192(combo_key, &encrypted)?
             };
