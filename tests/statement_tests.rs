@@ -3,9 +3,7 @@
 //! These tests verify the statement parsing, execute message building,
 //! describe info parsing, and fetch message building.
 
-use oracle_rs::constants::{
-    FunctionCode, MessageType, OracleType, PacketType, PACKET_HEADER_SIZE,
-};
+use oracle_rs::constants::{FunctionCode, MessageType, OracleType, PacketType, PACKET_HEADER_SIZE};
 use oracle_rs::messages::{ExecuteMessage, ExecuteOptions, FetchMessage};
 use oracle_rs::statement::{BindInfo, ColumnInfo, Statement, StatementType};
 use oracle_rs::Capabilities;
@@ -320,7 +318,7 @@ mod fetch_message_tests {
         let msg = FetchMessage::new(1, 50);
         let caps = Capabilities::new();
 
-        let packet = msg.build_request(&caps).unwrap();
+        let packet = msg.build_request(&caps, false).unwrap();
 
         // Verify packet structure
         assert!(packet.len() > PACKET_HEADER_SIZE);
@@ -338,7 +336,7 @@ mod fetch_message_tests {
         let caps = Capabilities::new();
 
         // Should still build successfully (server will return no rows)
-        let packet = msg.build_request(&caps).unwrap();
+        let packet = msg.build_request(&caps, false).unwrap();
         assert!(packet.len() > PACKET_HEADER_SIZE);
     }
 
@@ -347,7 +345,7 @@ mod fetch_message_tests {
         let msg = FetchMessage::new(1, 10000);
         let caps = Capabilities::new();
 
-        let packet = msg.build_request(&caps).unwrap();
+        let packet = msg.build_request(&caps, false).unwrap();
         assert!(packet.len() > PACKET_HEADER_SIZE);
     }
 }
@@ -361,7 +359,10 @@ mod oracle_type_tests {
         assert_eq!(OracleType::try_from(2u8).unwrap(), OracleType::Number);
         assert_eq!(OracleType::try_from(12u8).unwrap(), OracleType::Date);
         assert_eq!(OracleType::try_from(96u8).unwrap(), OracleType::Char);
-        assert_eq!(OracleType::try_from(100u8).unwrap(), OracleType::BinaryFloat);
+        assert_eq!(
+            OracleType::try_from(100u8).unwrap(),
+            OracleType::BinaryFloat
+        );
         assert_eq!(
             OracleType::try_from(101u8).unwrap(),
             OracleType::BinaryDouble
@@ -501,7 +502,7 @@ mod integration_tests {
 
         // 4. Fetch more rows
         let fetch = FetchMessage::new(stmt.cursor_id(), 100);
-        let fetch_packet = fetch.build_request(&caps).unwrap();
+        let fetch_packet = fetch.build_request(&caps, false).unwrap();
         assert!(!fetch_packet.is_empty());
     }
 

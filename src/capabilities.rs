@@ -4,8 +4,7 @@
 //! that are negotiated between client and server during connection establishment.
 
 use crate::constants::{
-    accept_flags, ccap_index, ccap_value, charset, rcap_index, rcap_value, service_options,
-    version,
+    accept_flags, ccap_index, ccap_value, charset, rcap_index, rcap_value, service_options, version,
 };
 
 /// Driver name sent during protocol negotiation
@@ -62,7 +61,11 @@ impl Capabilities {
             ncharset_id: charset::UTF16,
             compile_caps: vec![0; ccap_index::MAX],
             runtime_caps: vec![0; rcap_index::MAX],
-            ttc_field_version: ccap_value::FIELD_VERSION_MAX,
+            // 23.1 EXT 1 (18) adds a token number to every function message.
+            // This driver does not write that field yet; advertising 23.4 (24)
+            // makes 23ai servers parse FETCH with the wrong layout and never reply.
+            // Cap at 23.1 until token numbers are implemented on every message.
+            ttc_field_version: ccap_value::FIELD_VERSION_23_1,
             sdu: 8192,
             max_string_size: 4000,
             supports_fast_auth: false,
@@ -252,7 +255,7 @@ mod tests {
         assert_eq!(caps.ncharset_id, charset::UTF16);
         assert_eq!(caps.compile_caps.len(), ccap_index::MAX);
         assert_eq!(caps.runtime_caps.len(), rcap_index::MAX);
-        assert_eq!(caps.ttc_field_version, ccap_value::FIELD_VERSION_MAX);
+        assert_eq!(caps.ttc_field_version, ccap_value::FIELD_VERSION_23_1);
         assert!(!caps.supports_fast_auth);
         assert!(!caps.supports_oob);
     }
@@ -267,7 +270,7 @@ mod tests {
         );
         assert_eq!(
             caps.compile_caps[ccap_index::FIELD_VERSION],
-            ccap_value::FIELD_VERSION_MAX
+            ccap_value::FIELD_VERSION_23_1
         );
         assert_ne!(caps.compile_caps[ccap_index::LOGON_TYPES], 0);
         assert_ne!(caps.compile_caps[ccap_index::TTC1], 0);
